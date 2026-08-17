@@ -74,53 +74,75 @@ pub async fn run_indexer() -> Result<()> {
                 let logger = runner.options.logger.clone();
 
                 runner.log_start();
-                // TODO: Error handling
-                _ = runner.fossick_many(options.site_source.clone(), options.glob);
 
-                let use_old_bundle = options.config_warnings.unconfigured_bundle_output
-                    && runner
-                        .fossicked_pages
-                        .iter()
-                        .filter(|p| p.has_old_bundle_reference)
-                        .next()
-                        .is_some();
-                if use_old_bundle {
-                    logger.warn(
+                // With a cache directory configured, try to update the bundle from
+                // the files that changed rather than reading the whole site.
+                let updated_in_place = if options.cache_dir.is_some() {
+                    match crate::incremental::try_incremental_build(&options).await {
+                        Ok(summary) => summary,
+                        Err(e) => {
+                            logger.warn(format!(
+                                "Indexing the whole site — the previous index could not be updated: {e}"
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let mut use_old_bundle = false;
+                if let Some(summary) = updated_in_place {
+                    summary.log(&logger);
+                } else {
+                    // TODO: Error handling
+                    _ = runner.fossick_many(options.site_source.clone(), options.glob);
+
+                    use_old_bundle = options.config_warnings.unconfigured_bundle_output
+                        && runner
+                            .fossicked_pages
+                            .iter()
+                            .filter(|p| p.has_old_bundle_reference)
+                            .next()
+                            .is_some();
+                    if use_old_bundle {
+                        logger.warn(
                             "!! Found references to a /_pagefind/ resource, running in pre-1.0 compatibility mode.",
                         );
-                }
-
-                runner.build_indexes().await?;
-                _ = &runner.write_files(None).await;
-
-                if options.cache_dir.is_some() {
-                    if let Err(e) = runner.save_incremental_cache() {
-                        logger.warn(format!(
-                            "The index cache could not be written, so the next run will index the whole site again: {e}"
-                        ));
                     }
-                }
 
-                if use_old_bundle {
-                    let old_bundle_location = options.site_source.join("_pagefind");
-                    _ = &runner.write_files(Some(old_bundle_location)).await;
-                }
+                    runner.build_indexes().await?;
+                    _ = &runner.write_files(None).await;
 
-                let has_default_ui = runner
-                    .fossicked_pages
-                    .iter()
-                    .any(|p| p.has_default_ui_reference);
+                    if options.cache_dir.is_some() {
+                        if let Err(e) = runner.save_incremental_cache() {
+                            logger.warn(format!(
+                                "The index cache could not be written, so the next run will index the whole site again: {e}"
+                            ));
+                        }
+                    }
 
-                if has_default_ui {
-                    logger.status(&crate::logging::boxed(
-                        "Pagefind found references to the Default UI (pagefind-ui.js)\n\
+                    if use_old_bundle {
+                        let old_bundle_location = options.site_source.join("_pagefind");
+                        _ = &runner.write_files(Some(old_bundle_location)).await;
+                    }
+
+                    let has_default_ui = runner
+                        .fossicked_pages
+                        .iter()
+                        .any(|p| p.has_default_ui_reference);
+
+                    if has_default_ui {
+                        logger.status(&crate::logging::boxed(
+                            "Pagefind found references to the Default UI (pagefind-ui.js)\n\
 on your site. The Default UI is supported and will continue\n\
 to work.\n\
 \n\
 As of 1.5.0, if you are setting up a new integration, use the\n\
 Component UI instead. It includes a search modal, better\n\
 accessibility and customization: https://pagefind.app/docs/search-ui/",
-                    ));
+                        ));
+                    }
                 }
 
                 let duration = start.elapsed();

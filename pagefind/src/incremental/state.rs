@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use minicbor::{Decode, Encode};
 
 use crate::{utils::full_hash, SearchOptions};
@@ -196,6 +196,14 @@ fn language_dir(language: &str) -> String {
     format!("{safe}-{}", &hash[0..6])
 }
 
+pub(crate) fn read_words(cache_dir: &Path, language: &str, page: usize) -> Result<Vec<String>> {
+    let path = words_path(cache_dir, language, page);
+    let bytes = std::fs::read(&path)?;
+    let words: Vec<String> = minicbor::decode(&bytes)
+        .map_err(|e| anyhow::anyhow!("Failed to decode {}: {e}", path.to_string_lossy()))?;
+    Ok(words)
+}
+
 pub(crate) fn write_words(
     cache_dir: &Path,
     language: &str,
@@ -238,6 +246,28 @@ impl CacheState {
         std::fs::write(&temp, encoded)?;
         std::fs::rename(&temp, &path)?;
         Ok(())
+    }
+
+    /// Read the cache written by a previous run, if it can be used for this one.
+    pub(crate) fn read(cache_dir: &Path, options: &SearchOptions) -> Result<Self> {
+        let bytes = std::fs::read(state_path(cache_dir))?;
+        let state: CacheState = minicbor::decode(&bytes)
+            .map_err(|e| anyhow::anyhow!("Failed to decode the index cache: {e}"))?;
+
+        if state.format_version != CACHE_FORMAT_VERSION {
+            bail!("the cache was written in an older format");
+        }
+        if state.pagefind_version != options.version {
+            bail!(
+                "the cache was written by Pagefind {}",
+                state.pagefind_version
+            );
+        }
+        if state.fingerprint != fingerprint(options) {
+            bail!("the indexing options changed since the cache was written");
+        }
+
+        Ok(state)
     }
 }
 
