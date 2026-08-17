@@ -27,6 +27,9 @@ pub struct PagefindIndexes {
     pub sorts: Vec<String>,
     pub language: String,
     pub word_count: usize,
+    /// Everything a later run needs to pick this index back up.
+    /// Only built when a cache directory is configured.
+    pub(crate) snapshot: Option<crate::incremental::LanguageSnapshot>,
 }
 
 #[derive(Clone)]
@@ -275,6 +278,24 @@ pub async fn build_indexes(
     let meta_fields_ref = meta.meta_fields.clone();
     let language_ref = language.clone();
 
+    // With a cache directory configured, this build also has to leave behind
+    // enough of itself for a later run to edit the index instead of rebuilding it.
+    let mut snapshot_pages: Option<Vec<crate::incremental::PageSnapshot>> =
+        options.cache_dir.as_ref().map(|_| {
+            pages
+                .iter()
+                .map(|page| crate::incremental::PageSnapshot {
+                    source: page.source_path.clone(),
+                    filters: page.fragment.data.filters.clone(),
+                    sorts: page.sort.clone(),
+                    fragment_hash: String::new(),
+                    full_fragment_hash: String::new(),
+                    word_count: page.fragment.data.word_count as u32,
+                    words: Vec::new(),
+                })
+                .collect()
+        });
+
     // Process pages in parallel - each page builds its own word map
     let page_results: Vec<PageProcessingResult> = pages
         .into_par_iter()
@@ -283,6 +304,11 @@ pub async fn build_indexes(
 
     // Merge results sequentially
     for result in page_results {
+        if let Some(snapshot_pages) = snapshot_pages.as_mut() {
+            snapshot_pages[result.encoded_page.page_number].words =
+                result.word_map.keys().cloned().collect();
+        }
+
         // Merge word maps using Entry API to avoid unnecessary clones
         for (word, packed) in result.word_map {
             match word_map.entry(word) {
@@ -362,6 +388,14 @@ pub async fn build_indexes(
             word_count: *word_count as u32,
         }));
 
+    if let Some(snapshot_pages) = snapshot_pages.as_mut() {
+        for (_, (hash, fragment)) in fragments.iter() {
+            let page = &mut snapshot_pages[fragment.page_number];
+            page.fragment_hash = hash.clone();
+            page.full_fragment_hash = fragment.full_hash.clone();
+        }
+    }
+
     let (filter_indexes, filters) = build_filter_indexes(filter_map, &language);
     meta.filters = filters;
 
@@ -381,6 +415,19 @@ pub async fn build_indexes(
     let word_count = word_map.len();
     let chunks = chunk_index(word_map, options.index_chunk_size);
     meta.index_chunks = chunk_meta(&chunks);
+
+    let chunk_shapes: Option<Vec<(String, String, u64)>> = snapshot_pages.as_ref().map(|_| {
+        chunks
+            .iter()
+            .map(|words| {
+                (
+                    words.first().map(|w| w.word.clone()).unwrap_or_default(),
+                    words.last().map(|w| w.word.clone()).unwrap_or_default(),
+                    words.iter().map(index_words::word_size).sum::<usize>() as u64,
+                )
+            })
+            .collect()
+    });
 
     // Encode word index chunks in parallel (delta encoding + CBOR serialization)
     let encoded_chunks: Vec<(usize, Vec<u8>, String)> = chunks
@@ -411,6 +458,27 @@ pub async fn build_indexes(
         meta.index_chunks[i].hash = short_hash.into();
     }
 
+    let snapshot = snapshot_pages.map(|pages| crate::incremental::LanguageSnapshot {
+        language: language.clone(),
+        pages,
+        chunks: chunk_shapes
+            .expect("chunk shapes are collected whenever pages are")
+            .into_iter()
+            .zip(meta.index_chunks.iter())
+            .map(
+                |((first_word, last_word, size), chunk)| crate::incremental::ChunkSnapshot {
+                    first_word,
+                    last_word,
+                    hash: chunk.hash.clone(),
+                    size,
+                },
+            )
+            .collect(),
+        meta_fields: meta.meta_fields.clone(),
+        filter_hashes: meta.filters.iter().map(|f| f.hash.clone()).collect(),
+        meta_hash: String::new(),
+    });
+
     let mut meta_index: Vec<u8> = Vec::new();
     let _ = minicbor::encode::<MetaIndex, &mut Vec<u8>>(meta, meta_index.as_mut());
 
@@ -420,10 +488,16 @@ pub async fn build_indexes(
         &full_hash(&meta_index)[0..=(language.len() + 7)]
     );
 
+    let snapshot = snapshot.map(|mut snapshot| {
+        snapshot.meta_hash = meta_hash.clone();
+        snapshot
+    });
+
     Ok(PagefindIndexes {
         word_indexes,
         filter_indexes,
         sorts,
+        snapshot,
         meta_index: (meta_hash, meta_index),
         fragments: fragments
             .into_iter()

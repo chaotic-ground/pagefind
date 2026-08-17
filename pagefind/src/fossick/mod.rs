@@ -51,6 +51,10 @@ pub struct MetaFossickedWord {
 #[derive(Debug, Clone)]
 pub struct FossickedData {
     pub url: String,
+    /// The file this page was read from, relative to the directory being indexed.
+    /// Only set for pages read from disk — the incremental cache keys pages by it,
+    /// so pages added through the service API are never cached between runs.
+    pub source_path: Option<PathBuf>,
     pub fragment: PageFragment,
     pub word_data: HashMap<String, Vec<FossickedWord>>,
     pub meta_word_data: HashMap<String, Vec<MetaFossickedWord>>,
@@ -305,8 +309,19 @@ impl Fossicker {
                 anyhow::anyhow!("Tried to index file with no specified URL or file path, ignoring.")
             })?;
 
+        let source_path = match (&self.file_path, &self.root_path) {
+            (Some(file_path), Some(root_path)) => Some(
+                file_path
+                    .strip_prefix(root_path)
+                    .unwrap_or(file_path)
+                    .to_path_buf(),
+            ),
+            _ => None,
+        };
+
         Ok(FossickedData {
             url: url.clone(), // Clone needed since url is used in both struct and fragment.data
+            source_path,
             has_custom_body: data.has_custom_body,
             force_inclusion: data.force_inclusion,
             has_html_element: data.has_html_element,
@@ -586,7 +601,6 @@ impl Fossicker {
 
         map
     }
-
 }
 
 fn strip_index_html(url: &str) -> &str {
