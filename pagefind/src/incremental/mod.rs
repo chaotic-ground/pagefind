@@ -84,10 +84,10 @@ pub(crate) struct ChunkSnapshot {
     pub(crate) size: u64,
 }
 
-/// What an incremental run did, for the log.
 pub(crate) struct IncrementalSummary {
     pub(crate) added: usize,
     pub(crate) updated: usize,
+    pub(crate) removed: usize,
     pub(crate) unchanged: usize,
     pub(crate) chunks_rewritten: usize,
 }
@@ -95,12 +95,14 @@ pub(crate) struct IncrementalSummary {
 impl IncrementalSummary {
     pub(crate) fn log(&self, logger: &crate::logging::Logger) {
         logger.info(format!(
-            "Total: \n  Indexed {} new page{}\n  Reindexed {} page{}\n  \
+            "Total: \n  Indexed {} new page{}\n  Reindexed {} page{}\n  Removed {} page{}\n  \
              Left {} page{} untouched\n  Rewrote {} index chunk{}",
             self.added,
             plural!(self.added),
             self.updated,
             plural!(self.updated),
+            self.removed,
+            plural!(self.removed),
             self.unchanged,
             plural!(self.unchanged),
             self.chunks_rewritten,
@@ -436,53 +438,41 @@ pub(crate) async fn try_incremental_build(
     let mut summary = IncrementalSummary {
         added: 0,
         updated: 0,
+        removed: 0,
         unchanged: unchanged.len(),
         chunks_rewritten: 0,
     };
+
+    // A file that changed but could not be read this time is no longer indexable,
+    // so its page goes the same way as a deleted one — and it is left out of the
+    // recorded sources, so the next run tries it again.
+    let parsed_paths: HashSet<&str> = fresh_sources
+        .iter()
+        .map(|source| source.path.as_str())
+        .collect();
+    let mut gone: Vec<SourceState> = deleted;
+    for (file, previous) in changed.iter() {
+        if !parsed_paths.contains(file.relative.as_str()) {
+            gone.push(previous.clone());
+        }
+    }
+
+    // Pages that are gone, or that moved out of the language they were in.
+    for source in gone.iter() {
+        if let (Some(language), Some(page)) = (source.language.as_ref(), source.page) {
+            edits
+                .entry(language.clone())
+                .or_default()
+                .removals
+                .push(page as usize);
+            summary.removed += 1;
+        }
+    }
 
     let previously: HashMap<&str, &SourceState> = changed
         .iter()
         .map(|(file, previous)| (file.relative.as_str(), previous))
         .collect();
-
-    // A page leaving the index — because its file was deleted, because it can no
-    // longer be read, or because it moved to another language — leaves a gap in the
-    // page numbers behind it. Pagefind addresses pages by position, so closing that
-    // gap means renumbering, which this run doesn't do: it hands the site to a full
-    // build instead.
-    let parsed_paths: HashSet<&str> = fresh_sources
-        .iter()
-        .map(|source| source.path.as_str())
-        .collect();
-    let departing = deleted
-        .iter()
-        .filter(|source| source.page.is_some())
-        .count()
-        + changed
-            .iter()
-            .filter(|(file, previous)| {
-                previous.page.is_some() && !parsed_paths.contains(file.relative.as_str())
-            })
-            .count()
-        + fresh_sources
-            .iter()
-            .filter(|source| {
-                previously
-                    .get(source.path.as_str())
-                    .is_some_and(|previous| {
-                        previous.page.is_some() && previous.language != source.language
-                    })
-            })
-            .count();
-    if departing > 0 {
-        log.info(format!(
-            "Indexing the whole site — {departing} page{} left the index, \
-             which moves the pages indexed after {}.",
-            plural!(departing),
-            if departing == 1 { "it" } else { "them" }
-        ));
-        return Ok(None);
-    }
 
     let mut parsed_by_source: HashMap<String, FossickedData> = parsed.into_iter().collect();
     for source in fresh_sources.iter_mut() {
@@ -500,7 +490,7 @@ pub(crate) async fn try_incremental_build(
 
         match (previous_placement, source.language.clone()) {
             // Reindexed in the language it was already in: it keeps its page number.
-            (Some((_, page_number)), Some(now)) => {
+            (Some((was, page_number)), Some(now)) if was == now => {
                 edits
                     .entry(now)
                     .or_default()
@@ -508,17 +498,21 @@ pub(crate) async fn try_incremental_build(
                     .push((page_number, page));
                 summary.updated += 1;
             }
-            // Newly indexed, so it goes on the end.
-            (None, Some(now)) => {
-                edits.entry(now).or_default().additions.push(page);
-                summary.added += 1;
+            // Moved between languages, or newly indexed, or no longer indexed.
+            (previous_placement, now) => {
+                if let Some((was, page_number)) = previous_placement {
+                    edits.entry(was).or_default().removals.push(page_number);
+                    summary.removed += 1;
+                }
+                if let Some(now) = now {
+                    edits.entry(now).or_default().additions.push(page);
+                    summary.added += 1;
+                }
             }
-            // Read, but with nothing in it to index.
-            (_, None) => {}
         }
     }
 
-    if summary.added == 0 && summary.updated == 0 {
+    if summary.added == 0 && summary.updated == 0 && summary.removed == 0 {
         // Files changed, but none of them was a page in the index. Recording them
         // is all this run has to do, so that they aren't read again next time.
         log.info("No indexed page changed — the search bundle is already up to date.");
@@ -531,6 +525,7 @@ pub(crate) async fn try_incremental_build(
 
     log.status("[Updating search indexes]");
 
+    // A language whose pages all disappeared leaves the index entirely.
     let mut written_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut stale_files: Vec<PathBuf> = Vec::new();
     let edited_languages: HashSet<String> = edits.keys().cloned().collect();
@@ -557,7 +552,17 @@ pub(crate) async fn try_incremental_build(
         written_files.extend(applied.writes);
         stale_files.extend(applied.stale);
 
-        cache.languages.push(state);
+        if state.pages.is_empty() {
+            stale_files.extend(
+                state
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunks::chunk_path(&options.bundle_output, &chunk.hash)),
+            );
+            state::remove_language_words(&cache_dir, &language);
+        } else {
+            cache.languages.push(state);
+        }
     }
 
     // Rebuild the parts that describe a language as a whole. These are cheap next to
@@ -639,6 +644,7 @@ pub(crate) async fn try_incremental_build(
 
 #[derive(Default)]
 struct LanguageEdits {
+    removals: Vec<usize>,
     updates: Vec<(usize, FossickedData)>,
     additions: Vec<FossickedData>,
 }
@@ -659,17 +665,54 @@ fn apply_edits(
     let language = state.language.clone();
     let mut editor = ChunkEditor::new(options, &state.chunks);
 
-    // A page being reindexed comes out of the word index first, so that the words
-    // it no longer has stop pointing at it.
-    let replaced: Vec<usize> = edits
-        .updates
+    // Pages being replaced and pages being removed both come out of the word index
+    // first; the difference is only whether the page number is then reused or
+    // filled in from the end.
+    let leaving: Vec<usize> = edits
+        .removals
         .iter()
-        .map(|(page_number, _)| *page_number)
+        .copied()
+        .chain(edits.updates.iter().map(|(page_number, _)| *page_number))
         .collect();
-    let replaced_words = read_page_words(cache_dir, &language, replaced.into_iter())?;
 
-    editor.preload(replaced_words.iter().flat_map(|(_, words)| words.iter()))?;
-    for (page_number, words) in replaced_words.iter() {
+    // Work out which pages move up to fill the gaps before touching anything, so
+    // that every chunk this run needs can be read in one parallel pass.
+    let removed: HashSet<usize> = edits.removals.iter().copied().collect();
+    let remaining = state.pages.len() - removed.len();
+    let mut holes: Vec<usize> = removed
+        .iter()
+        .copied()
+        .filter(|page_number| *page_number < remaining)
+        .collect();
+    holes.sort_unstable();
+    let movers: Vec<usize> = (remaining..state.pages.len())
+        .filter(|page_number| !removed.contains(page_number))
+        .collect();
+    let moves: Vec<(usize, usize)> = movers.into_iter().zip(holes).collect();
+
+    let replaced: HashSet<usize> = leaving.iter().copied().collect();
+    // A page whose postings were just taken out has nothing left to renumber.
+    let renumbering: Vec<(usize, usize)> = moves
+        .iter()
+        .copied()
+        .filter(|(from, _)| !replaced.contains(from))
+        .collect();
+
+    let leaving_words = read_page_words(cache_dir, &language, leaving.iter().copied())?;
+    let renumbering_words = read_page_words(
+        cache_dir,
+        &language,
+        renumbering.iter().map(|(from, _)| *from),
+    )?;
+
+    editor.preload(
+        leaving_words
+            .iter()
+            .chain(renumbering_words.iter())
+            .flat_map(|(_, words)| words.iter()),
+    )?;
+
+    for (page_number, words) in leaving_words.iter() {
         editor.remove_page(*page_number, words)?;
     }
 
@@ -680,9 +723,36 @@ fn apply_edits(
         .map(|page| (page.fragment_hash.clone(), page.full_fragment_hash.clone()))
         .collect();
 
+    for page_number in removed.iter() {
+        let page = &state.pages[*page_number];
+        stale.push(fragment_path(&options.bundle_output, &page.fragment_hash));
+        fragment_hashes.remove(&page.fragment_hash);
+        state::remove_words(cache_dir, &language, *page_number);
+    }
+
+    // Close the gaps left by removed pages, so page numbers stay dense: Pagefind
+    // addresses pages by position, and a gap would have to be carried in the
+    // metadata as a page that isn't there.
+    let renumbering_words: HashMap<usize, Vec<String>> = renumbering_words.into_iter().collect();
+    let mut moved: HashMap<usize, usize> = HashMap::new();
+    for (from, to) in moves {
+        match renumbering_words.get(&from) {
+            Some(words) => {
+                editor.renumber_page(from, to, words)?;
+                state::move_words(cache_dir, &language, from, to)?;
+            }
+            None => state::remove_words(cache_dir, &language, from),
+        }
+        state.pages.swap(from, to);
+        moved.insert(from, to);
+    }
+    state.pages.truncate(remaining);
+
     // Index the new and reindexed pages.
     let mut incoming: Vec<(Option<usize>, FossickedData)> = Vec::new();
     for (page_number, page) in edits.updates {
+        // The page may have been moved into a gap while it had no postings.
+        let page_number = moved.get(&page_number).copied().unwrap_or(page_number);
         incoming.push((Some(page_number), page));
     }
     for page in edits.additions {
@@ -942,6 +1012,21 @@ impl<'a> ChunkEditor<'a> {
             if chunks::word_is_empty(&chunk[position]) {
                 chunk.remove(position);
             }
+            self.dirty.insert(index);
+        }
+        Ok(())
+    }
+
+    fn renumber_page(&mut self, from: usize, to: usize, words: &[String]) -> Result<()> {
+        for word in words {
+            let Some(index) = self.chunk_for_word(word) else {
+                continue;
+            };
+            let chunk = self.load(index)?;
+            let Ok(position) = chunk.binary_search_by(|held| held.word.as_str().cmp(word)) else {
+                continue;
+            };
+            chunks::renumber_page_in_word(&mut chunk[position], from, to);
             self.dirty.insert(index);
         }
         Ok(())
@@ -1220,6 +1305,28 @@ fn filter_path(bundle_output: &Path, hash: &str) -> PathBuf {
         .join(format!("{hash}.pf_filter"))
 }
 
+/// The language pages without one of their own are folded into: whichever language
+/// the most pages declare, matching how a full build picks one.
+fn primary_language(sources: &[SourceState], any_custom_body: bool) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for source in sources.iter() {
+        if source.raw_language == "unknown" || !source.is_indexed(any_custom_body) {
+            continue;
+        }
+        *counts.entry(source.raw_language.as_str()).or_default() += 1;
+    }
+
+    counts
+        .into_iter()
+        .max_by(|(language_a, count_a), (language_b, count_b)| {
+            count_a
+                .cmp(count_b)
+                .then_with(|| language_b.cmp(language_a))
+        })
+        .map(|(language, _)| language.to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
 fn collect_files(options: &SearchOptions) -> Result<Vec<FileEntry>> {
     let Ok(glob) = Glob::new(&options.glob) else {
         bail!(
@@ -1246,28 +1353,6 @@ fn collect_files(options: &SearchOptions) -> Result<Vec<FileEntry>> {
             }
         })
         .collect())
-}
-
-/// The language pages without one of their own are folded into: whichever language
-/// the most pages declare, matching how a full build picks one.
-fn primary_language(sources: &[SourceState], any_custom_body: bool) -> String {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for source in sources.iter() {
-        if source.raw_language == "unknown" || !source.is_indexed(any_custom_body) {
-            continue;
-        }
-        *counts.entry(source.raw_language.as_str()).or_default() += 1;
-    }
-
-    counts
-        .into_iter()
-        .max_by(|(language_a, count_a), (language_b, count_b)| {
-            count_a
-                .cmp(count_b)
-                .then_with(|| language_b.cmp(language_a))
-        })
-        .map(|(language, _)| language.to_string())
-        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Size and modification time, as the pair a run compares to decide whether a file

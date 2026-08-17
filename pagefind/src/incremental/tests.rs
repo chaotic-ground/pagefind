@@ -766,8 +766,8 @@ async fn a_build_records_the_language_pages_without_one_were_folded_into() {
 }
 
 #[tokio::test]
-async fn changed_and_added_pages_are_reindexed() {
-    let site = TestSite::new("changed-and-added");
+async fn updates_added_changed_and_deleted_pages() {
+    let site = TestSite::new("mixed");
     for i in 0..12 {
         site.write(
             &format!("page-{i}.html"),
@@ -780,8 +780,83 @@ async fn changed_and_added_pages_are_reindexed() {
 
     site.write("page-3.html", "shared words page three rewritten entirely");
     site.write("page-12.html", "shared words page twelve is brand new");
+    site.remove("page-7.html");
 
     assert_matches_full_build(&site).await;
+}
+
+#[tokio::test]
+async fn removing_the_last_page_of_the_index() {
+    let site = TestSite::new("remove-last");
+    for i in 0..6 {
+        site.write(&format!("page-{i}.html"), &format!("content number {i}"));
+    }
+
+    let cached = site.options("cached", true);
+    full_build(&cached).await;
+
+    site.remove("page-5.html");
+
+    assert_matches_full_build(&site).await;
+}
+
+#[tokio::test]
+async fn pages_moving_between_languages() {
+    let site = TestSite::new("languages");
+    for i in 0..8 {
+        site.write_html(
+            &format!("page-{i}.html"),
+            &format!(
+                "<!DOCTYPE html><html lang=\"{}\"><head><title>Page {i}</title></head>\
+                 <body><h1>Page {i}</h1><p>parlons content {i}</p></body></html>",
+                if i < 6 { "en" } else { "fr" }
+            ),
+        );
+    }
+
+    let cached = site.options("cached", true);
+    full_build(&cached).await;
+
+    // One page changes language, and the last page of the French index leaves it
+    // entirely — which has to take the page out of one index and put it in another.
+    site.write_html(
+        "page-6.html",
+        "<!DOCTYPE html><html lang=\"en\"><head><title>Page 6</title></head>\
+         <body><h1>Page 6</h1><p>parlons content 6</p></body></html>",
+    );
+
+    assert_matches_full_build(&site).await;
+}
+
+#[tokio::test]
+async fn a_language_leaving_the_index_entirely() {
+    let site = TestSite::new("language-removed");
+    for i in 0..8 {
+        site.write_html(
+            &format!("page-{i}.html"),
+            &format!(
+                "<!DOCTYPE html><html lang=\"{}\"><head><title>Page {i}</title></head>\
+                 <body><h1>Page {i}</h1><p>content {i}</p></body></html>",
+                if i < 7 { "en" } else { "de" }
+            ),
+        );
+    }
+
+    let cached = site.options("cached", true);
+    full_build(&cached).await;
+
+    site.remove("page-7.html");
+
+    assert_matches_full_build(&site).await;
+
+    let entry: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(cached.bundle_output.join("pagefind-entry.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        entry["languages"]["de"].is_null(),
+        "a language with no pages left should leave the bundle"
+    );
 }
 
 #[tokio::test]
@@ -797,7 +872,7 @@ async fn many_runs_in_a_row_stay_correct() {
     let cached = site.options("cached", true);
     full_build(&cached).await;
 
-    // Each round both edits and adds, so the state has to survive being carried
+    // Each round edits, adds and removes, so the state has to survive being carried
     // forward — page numbers reused, chunks split, files replaced — many times over.
     for round in 0..10 {
         site.write(
@@ -808,21 +883,21 @@ async fn many_runs_in_a_row_stay_correct() {
             &format!("added-{round}.html"),
             &format!("added in round {round} common words"),
         );
+        site.remove(&format!("page-{}.html", 39 - round));
 
         let summary = try_incremental_build(&cached)
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("round {round} should have been incremental"));
-        assert_eq!(summary.added, 1, "round {round}");
-        assert_eq!(summary.updated, 1, "round {round}");
+        assert_eq!(summary.removed, 1, "round {round}");
     }
 
     assert_matches_full_build(&site).await;
 }
 
 #[tokio::test]
-async fn a_page_leaving_the_index_falls_back_to_a_full_build() {
-    let site = TestSite::new("page-removed");
+async fn a_page_that_can_no_longer_be_read_leaves_the_index() {
+    let site = TestSite::new("unreadable");
     for i in 0..8 {
         site.write(&format!("page-{i}.html"), &format!("content {i}"));
     }
@@ -830,12 +905,35 @@ async fn a_page_leaving_the_index_falls_back_to_a_full_build() {
     let cached = site.options("cached", true);
     full_build(&cached).await;
 
-    // Pages are addressed by position, so taking one out moves every page after it.
-    // Until this run can renumber them, a deleted page means indexing the site again.
-    site.remove("page-2.html");
+    // Replacing the file with a directory makes reading it fail, standing in for
+    // any file that was indexed once and can't be read now. Left in the index it
+    // would come back as a second copy of the page on the following run.
+    let path = site.site().join("page-4.html");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
 
-    assert!(
-        try_incremental_build(&cached).await.unwrap().is_none(),
-        "a deleted page should be indexed by a full build"
+    let summary = try_incremental_build(&cached).await.unwrap().unwrap();
+    assert_eq!(
+        summary.removed, 1,
+        "the unreadable page should leave the index"
     );
+
+    let bundle = read_bundle(&cached.bundle_output);
+    assert!(
+        !bundle.pages["en"].iter().any(|url| url.contains("page-4")),
+        "the unreadable page should not still be searchable"
+    );
+
+    // And the run after it should not find a second copy of the page either.
+    std::fs::remove_dir(&path).unwrap();
+    site.write("page-4.html", "content 4 again");
+    let summary = try_incremental_build(&cached).await.unwrap().unwrap();
+    assert_eq!(summary.added, 1);
+
+    let bundle = read_bundle(&cached.bundle_output);
+    let copies = bundle.pages["en"]
+        .iter()
+        .filter(|url| url.contains("page-4"))
+        .count();
+    assert_eq!(copies, 1, "the page should be in the index exactly once");
 }
