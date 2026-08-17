@@ -7,9 +7,9 @@ use crate::{SearchOptions, PAGEFIND_VERSION};
 use flate2::write::GzEncoder; // TODO: Replace flate2 with async-compression since we
 use flate2::Compression; //   // require that crate for the input compression anyway.
 use futures::future::join_all;
-use std::collections::BTreeMap;
 use include_dir::{include_dir, Dir};
 use minifier::js::minify;
+use std::collections::BTreeMap;
 use tokio::fs::{create_dir_all, File};
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
@@ -258,20 +258,67 @@ async fn write_common(
     }
 }
 
+/// The bundled WASM for a language, if Pagefind ships stemming for it.
+pub(crate) fn language_wasm_path(language: &str) -> Option<String> {
+    let base_language = language.split('-').next().unwrap();
+    let wasm_path = format!(
+        "pagefind_web_bg.{}.{}.wasm.gz",
+        base_language,
+        env!("CARGO_PKG_VERSION")
+    );
+
+    if WEB_WASM_FILES.contains(&wasm_path) {
+        Some(wasm_path)
+    } else {
+        None
+    }
+}
+
+/// Compress a bundle file the way the search client expects to receive it.
+///
+/// Compression is the expensive half of writing a bundle, so it is split out from
+/// the write itself: a caller with many files to write can compress them in
+/// parallel and then write the results.
+pub(crate) fn compress_bundle_file(contents: &[u8]) -> Vec<u8> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    gz.write_all(b"pagefind_dcd")
+        .expect("Writing to a buffer can't fail");
+    gz.write_all(contents)
+        .expect("Writing to a buffer can't fail");
+    gz.finish().expect("Compressing to a buffer can't fail")
+}
+
+/// Write an already-compressed bundle file.
+pub(crate) async fn write_compressed_file(filename: PathBuf, contents: &[u8]) {
+    write(
+        filename,
+        vec![contents],
+        Compress::None,
+        WriteBehavior::Disk,
+    )
+    .await;
+}
+
+/// Write the WASM a language needs to search, if Pagefind ships one for it.
+pub(crate) async fn write_language_wasm(language: &str, outdir: &PathBuf) {
+    let Some(wasm_path) = language_wasm_path(language) else {
+        return;
+    };
+    write(
+        outdir.join(format!("wasm.{language}.pagefind")),
+        vec![WEB_WASM_FILES
+            .get_file(wasm_path)
+            .expect("WASM should exist")
+            .contents()],
+        Compress::None,
+        WriteBehavior::Disk,
+    )
+    .await;
+}
+
 impl PagefindIndexes {
     fn lang_wasm_path(&self) -> Option<String> {
-        let base_language = self.language.split('-').next().unwrap();
-        let wasm_path = format!(
-            "pagefind_web_bg.{}.{}.wasm.gz",
-            base_language,
-            env!("CARGO_PKG_VERSION")
-        );
-
-        if WEB_WASM_FILES.contains(&wasm_path) {
-            Some(wasm_path)
-        } else {
-            None
-        }
+        language_wasm_path(&self.language)
     }
 
     pub fn get_lang_meta(&self, options: &SearchOptions) -> LanguageMeta {

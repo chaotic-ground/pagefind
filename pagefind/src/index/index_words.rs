@@ -1,16 +1,20 @@
-use minicbor::Encode;
+use minicbor::{Decode, Encode};
 
 /// The word index chunks in `pagefind/index/`
 
 /// A single word index chunk: `pagefind/index/*.pf_index`
-#[derive(Encode)]
+///
+/// These types are decodable as well as encodable so that an incremental run can
+/// read a chunk it built earlier back in, edit the pages of the words it holds,
+/// and write it out again without reindexing the rest of the site.
+#[derive(Encode, Decode)]
 pub struct WordIndex {
     #[n(0)]
     pub words: Vec<PackedWord>,
 }
 
 /// A single word as an inverse index of all locations on the site
-#[derive(Encode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug)]
 pub struct PackedWord {
     #[n(0)]
     pub word: String,
@@ -21,7 +25,7 @@ pub struct PackedWord {
 }
 
 /// A variant of a word with different diacritics (e.g., "café" vs "cafe")
-#[derive(Encode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug)]
 pub struct PackedVariant {
     #[n(0)]
     pub form: String,
@@ -30,7 +34,7 @@ pub struct PackedVariant {
 }
 
 /// A set of locations on a given page
-#[derive(Encode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug)]
 pub struct PackedPage {
     #[n(0)]
     pub page_number: usize, // Won't exceed u32 but saves us some into()s

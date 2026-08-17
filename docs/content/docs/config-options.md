@@ -112,6 +112,32 @@ Keeps `index.html` at the end of search result paths. By default, a file at `ani
 |--------------------|------------------|------------------|
 | `--keep-index-url` | `PAGEFIND_KEEP_INDEX_URL` | `keep_index_url` |
 
+### Cache directory
+Keeps indexing state in the given directory, so that later runs only reindex the files that changed. Off by default, in which case every run indexes the whole site.
+
+This is worth setting when the same site is indexed over and over and few pages change between runs — a wiki or CMS rebuilding its index after an edit, or a local development loop. It makes little difference to a site built from scratch each time in CI, where the cache directory would be empty anyway.
+
+```bash
+pagefind --site public --cache-dir .pagefind-cache
+```
+
+Pagefind decides a file has changed if its size or modification time differs from the previous run, in the same way a build tool does. A file that is rewritten with the same size and timestamp is not reindexed, so a process that rewrites files without updating their modification time should not use this option.
+
+A run falls back to indexing the whole site — and refreshes the cache as it goes — whenever it can't safely do less, including:
+
+- when there is no cache yet, or it was written by a different version of Pagefind
+- when any option that changes what gets indexed has changed since the cache was written
+- when more than half the site changed, at which point indexing everything is faster anyway
+- when a site-wide change means untouched pages would now be indexed differently, such as the first `data-pagefind-body` appearing on the site
+
+The cache is only ever an optimization, and is never read by the browser. Deleting it costs one full index and nothing else, and the search bundle it produces answers exactly what a full index would. The cache does take up disk space of the same order as the site being indexed, and belongs outside your published output.
+
+> Incremental indexing applies to the Pagefind CLI. Indexes built through the [NodeJS](/docs/node-api/) or [Python](/docs/py-api/) APIs are built in memory from the records you supply, so there is nothing for Pagefind to carry between runs.
+
+| CLI Flag             | ENV Variable        | Config Key  |
+|----------------------|---------------------|-------------|
+| `--cache-dir <PATH>` | `PAGEFIND_CACHE_DIR` | `cache_dir` |
+
 ### Write playground
 Writes the Pagefind playground files to `/playground` within your bundle directory. For most sites, this will make the Pagefind playground available at `/pagefind/playground/`.
 

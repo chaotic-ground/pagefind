@@ -156,6 +156,13 @@ pub(crate) struct PagefindInboundConfig {
     #[serde(default = "defaults::default_false")]
     pub(crate) write_playground: bool,
 
+    #[clap(
+        long,
+        help = "Keep indexing state in this directory, so that later runs only reindex the files that changed. Speeds up rebuilds of a large site where each run changes few pages."
+    )]
+    #[clap(required = false)]
+    pub(crate) cache_dir: Option<String>,
+
     #[clap(long)]
     #[clap(required = false, hide = true)]
     #[serde(default = "defaults::default_false")]
@@ -237,6 +244,9 @@ pub(crate) struct SearchOptions {
     pub(crate) write_playground: bool,
     pub(crate) config_warnings: ConfigWarnings,
     pub(crate) index_chunk_size: usize,
+    /// Where to keep the indexing state that lets a run reindex only what changed.
+    /// `None` disables incremental indexing, and every run indexes the whole site.
+    pub(crate) cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +307,11 @@ impl SearchOptions {
                 site_source.join(subdir)
             };
 
+            let cache_dir = config
+                .cache_dir
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| working_directory.join(dir));
+
             let mut include_characters = WORD_SYMBOLS.to_vec();
             if let Some(custom_include_characters) = config.include_characters {
                 include_characters.extend(custom_include_characters.chars());
@@ -325,6 +340,7 @@ impl SearchOptions {
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(defaults::default_index_chunk_size()),
+                cache_dir,
             })
         }
     }
