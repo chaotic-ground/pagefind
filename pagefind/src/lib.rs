@@ -20,6 +20,7 @@ mod fragments;
 mod index;
 #[macro_use]
 mod logging;
+mod incremental;
 pub mod options;
 mod output;
 mod playground;
@@ -375,6 +376,12 @@ impl SearchState {
         }
 
         files
+    }
+
+    /// Record this build in the cache directory, so the next run can tell which
+    /// files changed without reading them all again.
+    pub(crate) fn save_incremental_cache(&self) -> Result<()> {
+        incremental::save_full_build(&self.options, &self.fossicked_pages)
     }
 
     pub fn log_start(&self) {

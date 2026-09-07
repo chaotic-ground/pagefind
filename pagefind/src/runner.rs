@@ -93,6 +93,14 @@ pub async fn run_indexer() -> Result<()> {
                 runner.build_indexes().await?;
                 _ = &runner.write_files(None).await;
 
+                if options.cache_dir.is_some() {
+                    if let Err(e) = runner.save_incremental_cache() {
+                        logger.warn(format!(
+                            "The index cache could not be written, so the next run will index the whole site again: {e}"
+                        ));
+                    }
+                }
+
                 if use_old_bundle {
                     let old_bundle_location = options.site_source.join("_pagefind");
                     _ = &runner.write_files(Some(old_bundle_location)).await;
