@@ -633,6 +633,11 @@ fn chunk_index(word_map: HashMap<String, PackedWord>, chunk_size: usize) -> Vec<
     // Sorting by a key clones every word to compare it; comparing them directly doesn't.
     words.sort_by(|a, b| a.word.cmp(&b.word));
 
+    chunk_words(words, chunk_size)
+}
+
+/// Split an ordered list of words into index chunks of roughly `chunk_size` locations.
+fn chunk_words(words: Vec<PackedWord>, chunk_size: usize) -> Vec<Vec<PackedWord>> {
     let mut index_chunks = Vec::new();
 
     let mut index_chunk = Vec::new();
@@ -645,8 +650,6 @@ fn chunk_index(word_map: HashMap<String, PackedWord>, chunk_size: usize) -> Vec<
             .sum::<usize>();
         index_chunk.push(word);
         if index_chunk_size >= chunk_size {
-            // Handing the chunk over and starting an empty one costs nothing, where
-            // cloning it copies every posting in the chunk before dropping the original.
             index_chunks.push(std::mem::take(&mut index_chunk));
             index_chunk_size = 0;
         }
@@ -668,6 +671,17 @@ fn chunk_meta(indexes: &[Vec<PackedWord>]) -> Vec<MetaChunk> {
             hash: "".into(),
         });
     }
+    trim_chunk_ranges(&mut named_chunks);
+
+    named_chunks
+}
+
+/// Shorten each chunk's published word range to the shortest prefix that still
+/// separates it from its neighbour, so that a search only has to fetch the chunks
+/// that could hold the word.
+///
+/// Expects each chunk's `from` and `to` to be the first and last word it holds.
+fn trim_chunk_ranges(named_chunks: &mut [MetaChunk]) {
     if named_chunks.len() > 1 {
         for i in 0..named_chunks.len() - 1 {
             let chunks = &mut named_chunks[i..=i + 1];
@@ -680,8 +694,6 @@ fn chunk_meta(indexes: &[Vec<PackedWord>]) -> Vec<MetaChunk> {
             chunks[1].from = prefixes.1;
         }
     }
-
-    named_chunks
 }
 
 fn get_prefixes((a, b): (&str, &str)) -> (String, String) {
