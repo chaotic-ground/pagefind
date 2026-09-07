@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use flate2::Compression; //   // require that crate for the input compression an
 use std::collections::BTreeMap;
 use include_dir::{include_dir, Dir};
 use minifier::js::minify;
+use rayon::prelude::*;
 use tokio::fs::{create_dir_all, File};
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
@@ -414,28 +416,56 @@ struct PendingFile<'a> {
     write_behavior: WriteBehavior,
 }
 
-/// Compress and write a set of bundle files.
-async fn write_all(files: Vec<PendingFile<'_>>) -> Vec<SyntheticFile> {
-    let mut synthetic = Vec::new();
+/// How many files are compressed and written at a time.
+///
+/// Compressing everything at once would hold a second copy of the whole bundle in
+/// memory, which on a large site is a lot; a batch at a time keeps the cores busy
+/// without that.
+const WRITE_BATCH: usize = 256;
 
-    for file in files {
-        match file.write_behavior {
-            WriteBehavior::Synthetic => synthetic.push(SyntheticFile {
-                filename: file.filename,
-                contents: encode(&file.content_chunks, file.compression),
-            }),
-            // For "immutable" (hashed) files, don't re-write them as the contents
-            // _should_ be unchanged.
-            WriteBehavior::Immutable if file.filename.exists() => {}
-            WriteBehavior::Immutable | WriteBehavior::Disk => {
-                if let Some(parent) = file.filename.parent() {
-                    create_dir_all(parent).await.unwrap();
-                }
-                write_to_disk(
-                    file.filename,
+/// Compress and write a set of bundle files.
+///
+/// Compression is where most of the time spent writing a bundle goes, and each file
+/// is independent of the others, so a batch is compressed across all cores before
+/// being written.
+async fn write_all(files: Vec<PendingFile<'_>>) -> Vec<SyntheticFile> {
+    // For "immutable" (hashed) files, don't re-write them as the contents _should_ be
+    // unchanged — and don't spend anything compressing them either.
+    let files: Vec<PendingFile> = files
+        .into_iter()
+        .filter(|file| {
+            !matches!(file.write_behavior, WriteBehavior::Immutable) || !file.filename.exists()
+        })
+        .collect();
+
+    for parent in files
+        .iter()
+        .filter(|file| !matches!(file.write_behavior, WriteBehavior::Synthetic))
+        .filter_map(|file| file.filename.parent())
+        .collect::<HashSet<_>>()
+    {
+        create_dir_all(parent).await.unwrap();
+    }
+
+    let mut synthetic = Vec::new();
+    for batch in files.chunks(WRITE_BATCH) {
+        let compressed: Vec<(PathBuf, Vec<u8>, WriteBehavior)> = batch
+            .par_iter()
+            .map(|file| {
+                (
+                    file.filename.clone(),
                     encode(&file.content_chunks, file.compression),
+                    file.write_behavior,
                 )
-                .await
+            })
+            .collect();
+
+        for (filename, contents, write_behavior) in compressed {
+            match write_behavior {
+                WriteBehavior::Synthetic => synthetic.push(SyntheticFile { filename, contents }),
+                WriteBehavior::Immutable | WriteBehavior::Disk => {
+                    write_to_disk(filename, contents).await
+                }
             }
         }
     }
