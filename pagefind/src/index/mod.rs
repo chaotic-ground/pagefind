@@ -33,11 +33,11 @@ pub struct PagefindIndexes {
 }
 
 #[derive(Clone)]
-struct IntermediaryPageData {
-    full_hash: String,
-    encoded_data: String,
-    word_count: usize,
-    page_number: usize,
+pub(crate) struct IntermediaryPageData {
+    pub(crate) full_hash: String,
+    pub(crate) encoded_data: String,
+    pub(crate) word_count: usize,
+    pub(crate) page_number: usize,
 }
 
 #[derive(Debug)]
@@ -48,17 +48,17 @@ enum SortType {
 
 /// Results from processing a single page in parallel.
 /// Contains the word map, filter entries, and encoded page data for one page.
-struct PageProcessingResult {
-    word_map: HashMap<String, PackedWord>,
-    filter_entries: Vec<(String, String, usize)>, // (filter, value, page_number)
-    encoded_page: IntermediaryPageData,
+pub(crate) struct PageProcessingResult {
+    pub(crate) word_map: HashMap<String, PackedWord>,
+    pub(crate) filter_entries: Vec<(String, String, usize)>, // (filter, value, page_number)
+    pub(crate) encoded_page: IntermediaryPageData,
 }
 
 /// Turn one fossicked page into the words, filters and fragment it contributes to an index.
 ///
 /// `meta_fields` is the index-wide list of metadata field names, which the per-page field IDs
 /// are remapped onto, and so must already contain every field name this page carries.
-fn process_page(
+pub(crate) fn process_page(
     page: FossickedData,
     meta_fields: &[String],
     language: &str,
@@ -509,7 +509,7 @@ pub async fn build_indexes(
 }
 
 /// Build the prebuilt sort orders published in the metadata.
-fn build_sorts(
+pub(crate) fn build_sorts(
     page_sorts: &[(usize, &BTreeMap<String, String>)],
     options: &SearchOptions,
 ) -> Vec<MetaSort> {
@@ -567,7 +567,7 @@ fn build_sorts(
 }
 
 /// Encode one filter index per filter, naming each by a hash of its contents.
-fn build_filter_indexes(
+pub(crate) fn build_filter_indexes(
     filter_map: HashMap<String, HashMap<String, Vec<usize>>>,
     language: &str,
 ) -> (HashMap<String, Vec<u8>>, Vec<MetaFilter>) {
@@ -683,7 +683,7 @@ fn chunk_index(word_map: HashMap<String, PackedWord>, chunk_size: usize) -> Vec<
 }
 
 /// Split an ordered list of words into index chunks of roughly `chunk_size` locations.
-fn chunk_words(words: Vec<PackedWord>, chunk_size: usize) -> Vec<Vec<PackedWord>> {
+pub(crate) fn chunk_words(words: Vec<PackedWord>, chunk_size: usize) -> Vec<Vec<PackedWord>> {
     let mut index_chunks = Vec::new();
 
     let mut index_chunk = Vec::new();
@@ -723,7 +723,7 @@ fn chunk_meta(indexes: &[Vec<PackedWord>]) -> Vec<MetaChunk> {
 /// that could hold the word.
 ///
 /// Expects each chunk's `from` and `to` to be the first and last word it holds.
-fn trim_chunk_ranges(named_chunks: &mut [MetaChunk]) {
+pub(crate) fn trim_chunk_ranges(named_chunks: &mut [MetaChunk]) {
     if named_chunks.len() > 1 {
         for i in 0..named_chunks.len() - 1 {
             let chunks = &mut named_chunks[i..=i + 1];

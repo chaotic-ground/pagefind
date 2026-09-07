@@ -259,20 +259,60 @@ async fn write_common(
     }
 }
 
+/// The bundled WASM for a language, if Pagefind ships stemming for it.
+pub(crate) fn language_wasm_path(language: &str) -> Option<String> {
+    let base_language = language.split('-').next().unwrap();
+    let wasm_path = format!(
+        "pagefind_web_bg.{}.{}.wasm.gz",
+        base_language,
+        env!("CARGO_PKG_VERSION")
+    );
+
+    if WEB_WASM_FILES.contains(&wasm_path) {
+        Some(wasm_path)
+    } else {
+        None
+    }
+}
+
+/// Write the WASM a language needs to search, if Pagefind ships one for it.
+pub(crate) async fn write_language_wasm(language: &str, outdir: &PathBuf) {
+    let Some(wasm_path) = language_wasm_path(language) else {
+        return;
+    };
+    write_all(vec![pending(
+        outdir.join(format!("wasm.{language}.pagefind")),
+        vec![WEB_WASM_FILES
+            .get_file(wasm_path)
+            .expect("WASM should exist")
+            .contents()],
+        Compress::None,
+        WriteBehavior::Disk,
+    )])
+    .await;
+}
+
+/// Write a set of bundle files whose names are hashes of their contents.
+pub(crate) async fn write_hashed_files(files: &[(PathBuf, Vec<u8>)]) {
+    write_all(
+        files
+            .iter()
+            .map(|(filename, contents)| {
+                pending(
+                    filename.clone(),
+                    vec![contents],
+                    Compress::GZ,
+                    WriteBehavior::Immutable,
+                )
+            })
+            .collect(),
+    )
+    .await;
+}
+
 impl PagefindIndexes {
     fn lang_wasm_path(&self) -> Option<String> {
-        let base_language = self.language.split('-').next().unwrap();
-        let wasm_path = format!(
-            "pagefind_web_bg.{}.{}.wasm.gz",
-            base_language,
-            env!("CARGO_PKG_VERSION")
-        );
-
-        if WEB_WASM_FILES.contains(&wasm_path) {
-            Some(wasm_path)
-        } else {
-            None
-        }
+        language_wasm_path(&self.language)
     }
 
     pub fn get_lang_meta(&self, options: &SearchOptions) -> LanguageMeta {

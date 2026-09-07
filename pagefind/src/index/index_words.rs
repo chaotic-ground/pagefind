@@ -55,6 +55,10 @@ pub fn word_size(word: &PackedWord) -> usize {
         .sum()
 }
 
+pub fn chunk_size(words: &[PackedWord]) -> usize {
+    words.iter().map(word_size).sum()
+}
+
 /// Delta encode a chunk's page numbers and serialise it, ready to be written.
 ///
 /// Takes the words by value: the delta encoding is applied in place, so a chunk is
