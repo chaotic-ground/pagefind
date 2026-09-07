@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::index::index_metadata::MetaIndex;
 use crate::options::PagefindInboundConfig;
 use crate::{SearchOptions, SearchState};
 
@@ -276,4 +277,124 @@ async fn a_build_records_the_language_pages_without_one_were_folded_into() {
         .unwrap();
     assert_eq!(folded.raw_language, "unknown");
     assert_eq!(folded.language.as_deref(), Some("de"));
+}
+
+/// Read a bundle back out of the directory it was written to.
+///
+/// Everything a bundle says about itself is written by hand: hashes name files,
+/// page numbers are positions, and chunk ranges say which words a chunk holds.
+/// Reading it back is the only way to check those line up with each other, and it
+/// is what a run that edits an existing bundle will have to do for real.
+mod bundle {
+    use std::io::Read;
+    use std::path::Path;
+
+    use flate2::read::GzDecoder;
+
+    use crate::index::index_words::{decode_chunk, PackedWord};
+
+    const MAGIC: &[u8] = b"pagefind_dcd";
+
+    pub(super) fn ungzip(path: &Path) -> Vec<u8> {
+        let compressed = std::fs::read(path).unwrap_or_else(|e| panic!("reading {path:?}: {e}"));
+        let mut decoder = GzDecoder::new(&compressed[..]);
+        let mut bytes = Vec::new();
+        decoder
+            .read_to_end(&mut bytes)
+            .unwrap_or_else(|e| panic!("decompressing {path:?}: {e}"));
+        assert!(bytes.starts_with(MAGIC), "{path:?} lost its magic");
+        bytes.split_off(MAGIC.len())
+    }
+
+    pub(super) fn read_chunk(outdir: &Path, hash: &str) -> Vec<PackedWord> {
+        let path = outdir.join("index").join(format!("{hash}.pf_index"));
+        decode_chunk(&ungzip(&path)).unwrap_or_else(|e| panic!("decoding {path:?}: {e}"))
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_describes_itself_consistently() {
+    let site = TestSite::new("bundle-consistency");
+    for i in 0..40 {
+        site.write_page(
+            &format!("page-{i}.html"),
+            &format!("alpha beta gamma delta page {i} unique{i}"),
+        );
+    }
+
+    let options = site.options();
+    full_build(&options).await;
+
+    let outdir = &options.bundle_output;
+    let entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(outdir.join("pagefind-entry.json")).unwrap())
+            .unwrap();
+
+    for (language, language_meta) in entry["languages"].as_object().unwrap() {
+        let hash = language_meta["hash"].as_str().unwrap();
+        let meta: MetaIndex = minicbor::decode(&bundle::ungzip(
+            &outdir.join(format!("pagefind.{hash}.pf_meta")),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            meta.pages.len(),
+            language_meta["page_count"].as_u64().unwrap() as usize,
+            "[{language}] the entry file and the metadata should agree on the page count"
+        );
+
+        for page in meta.pages.iter() {
+            let fragment = bundle::ungzip(
+                &outdir
+                    .join("fragment")
+                    .join(format!("{}.pf_fragment", page.hash)),
+            );
+            let fragment: serde_json::Value = serde_json::from_slice(&fragment).unwrap();
+            assert!(fragment["url"].as_str().is_some());
+            assert_eq!(
+                fragment["word_count"].as_u64().unwrap() as u32,
+                page.word_count,
+                "[{language}] a page's word count should match its fragment"
+            );
+        }
+
+        assert!(!meta.index_chunks.is_empty());
+        for chunk in meta.index_chunks.iter() {
+            let words = bundle::read_chunk(outdir, &chunk.hash);
+            assert!(!words.is_empty(), "[{language}] an index chunk is empty");
+
+            for word in words.iter() {
+                // The search client fetches a chunk when the term it is looking for
+                // falls in the chunk's published range, so every word in the chunk
+                // has to fall in that range too.
+                assert!(
+                    word.word.as_str() >= chunk.from.as_str()
+                        && word.word.as_str() <= chunk.to.as_str(),
+                    "[{language}] {:?} is held in the chunk published as {:?}..{:?}",
+                    word.word,
+                    chunk.from,
+                    chunk.to
+                );
+
+                // Page numbers come back as read: `decode_chunk` has already
+                // undone the delta encoding they are stored with.
+                let mut last_page = None;
+                for page in word.pages.iter() {
+                    assert!(
+                        page.page_number < meta.pages.len(),
+                        "[{language}] {:?} points at page {}, of {}",
+                        word.word,
+                        page.page_number,
+                        meta.pages.len()
+                    );
+                    assert!(
+                        last_page < Some(page.page_number),
+                        "[{language}] {:?} lists its pages out of order",
+                        word.word
+                    );
+                    last_page = Some(page.page_number);
+                }
+            }
+        }
+    }
 }

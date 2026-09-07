@@ -15,9 +15,9 @@ use index_words::{PackedPage, PackedVariant, PackedWord};
 
 use self::index_metadata::MetaSort;
 
-mod index_filter;
-mod index_metadata;
-mod index_words;
+pub(crate) mod index_filter;
+pub(crate) mod index_metadata;
+pub(crate) mod index_words;
 
 pub struct PagefindIndexes {
     pub word_indexes: HashMap<String, Vec<u8>>,

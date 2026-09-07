@@ -1,16 +1,20 @@
-use minicbor::Encode;
+use minicbor::{Decode, Encode};
 
 /// The word index chunks in `pagefind/index/`
 
 /// A single word index chunk: `pagefind/index/*.pf_index`
-#[derive(Encode)]
+///
+/// These types are decodable as well as encodable so that a chunk written by an
+/// earlier run can be read back, rather than only rebuilt from the pages it was
+/// built from.
+#[derive(Encode, Decode)]
 pub struct WordIndex {
     #[n(0)]
     pub words: Vec<PackedWord>,
 }
 
 /// A single word as an inverse index of all locations on the site
-#[derive(Encode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug)]
 pub struct PackedWord {
     #[n(0)]
     pub word: String,
@@ -21,7 +25,7 @@ pub struct PackedWord {
 }
 
 /// A variant of a word with different diacritics (e.g., "café" vs "cafe")
-#[derive(Encode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug)]
 pub struct PackedVariant {
     #[n(0)]
     pub form: String,
@@ -30,7 +34,7 @@ pub struct PackedVariant {
 }
 
 /// A set of locations on a given page
-#[derive(Encode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug)]
 pub struct PackedPage {
     #[n(0)]
     pub page_number: usize, // Won't exceed u32 but saves us some into()s
@@ -68,12 +72,35 @@ pub fn encode_chunk(mut words: Vec<PackedWord>) -> Vec<u8> {
     encoded
 }
 
+/// Read a chunk back, undoing the delta encoding so the words carry real page
+/// numbers again.
+pub fn decode_chunk(bytes: &[u8]) -> Result<Vec<PackedWord>, minicbor::decode::Error> {
+    let mut index: WordIndex = minicbor::decode(bytes)?;
+
+    for word in index.words.iter_mut() {
+        undelta_pages(&mut word.pages);
+        for variant in word.additional_variants.iter_mut() {
+            undelta_pages(&mut variant.pages);
+        }
+    }
+
+    Ok(index.words)
+}
+
 fn delta_pages(pages: &mut [PackedPage]) {
     let mut last_page: usize = 0;
     for page in pages.iter_mut() {
         let delta = page.page_number - last_page;
         last_page = page.page_number;
         page.page_number = delta;
+    }
+}
+
+fn undelta_pages(pages: &mut [PackedPage]) {
+    let mut last_page = 0;
+    for page in pages.iter_mut() {
+        last_page += page.page_number;
+        page.page_number = last_page;
     }
 }
 
@@ -100,5 +127,82 @@ mod tests {
             additional_variants: vec![],
         };
         assert_eq!(word_size(&word), 4 + 4);
+    }
+
+    #[test]
+    fn a_chunk_round_trips() {
+        let words = vec![
+            PackedWord {
+                word: "apple".into(),
+                pages: vec![
+                    PackedPage {
+                        page_number: 0,
+                        locs: vec![-25, 4, 9],
+                        meta_locs: vec![],
+                    },
+                    PackedPage {
+                        page_number: 90,
+                        locs: vec![3],
+                        meta_locs: vec![-1, 0],
+                    },
+                ],
+                additional_variants: vec![PackedVariant {
+                    form: "Apple".into(),
+                    pages: vec![PackedPage {
+                        page_number: 12,
+                        locs: vec![7],
+                        meta_locs: vec![],
+                    }],
+                }],
+            },
+            PackedWord {
+                word: "banana".into(),
+                pages: vec![PackedPage {
+                    page_number: 3,
+                    locs: vec![1],
+                    meta_locs: vec![],
+                }],
+                additional_variants: vec![],
+            },
+        ];
+
+        let decoded = decode_chunk(&encode_chunk(words.clone())).unwrap();
+
+        assert_eq!(decoded.len(), words.len());
+        for (decoded, original) in decoded.iter().zip(words.iter()) {
+            assert_eq!(decoded.word, original.word);
+            assert_eq!(
+                decoded
+                    .pages
+                    .iter()
+                    .map(|p| p.page_number)
+                    .collect::<Vec<_>>(),
+                original
+                    .pages
+                    .iter()
+                    .map(|p| p.page_number)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(decoded.pages[0].locs, original.pages[0].locs);
+            for (decoded, original) in decoded
+                .additional_variants
+                .iter()
+                .zip(original.additional_variants.iter())
+            {
+                assert_eq!(decoded.form, original.form);
+                assert_eq!(
+                    decoded
+                        .pages
+                        .iter()
+                        .map(|p| p.page_number)
+                        .collect::<Vec<_>>(),
+                    original
+                        .pages
+                        .iter()
+                        .map(|p| p.page_number)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

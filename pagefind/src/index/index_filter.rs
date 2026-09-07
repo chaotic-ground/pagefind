@@ -1,9 +1,9 @@
-use minicbor::Encode;
+use minicbor::{Decode, Encode};
 
 /// The filter index chunks in `pagefind/filter/`
 
 /// A single filter index chunk: `pagefind/filter/*.pf_filter`
-#[derive(Encode)]
+#[derive(Encode, Decode)]
 pub struct FilterIndex {
     #[n(0)]
     pub filter: String,
@@ -12,7 +12,7 @@ pub struct FilterIndex {
 }
 
 /// A single filter value as an inverse index of all locations on the site
-#[derive(Encode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug)]
 pub struct PackedValue {
     #[n(0)]
     pub value: String,

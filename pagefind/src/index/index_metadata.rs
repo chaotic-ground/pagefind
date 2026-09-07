@@ -1,9 +1,9 @@
-use minicbor::Encode;
+use minicbor::{Decode, Encode};
 
 /// The pagefind.pf_meta file loaded on init
 
 /// All metadata we need to glue together search queries & results
-#[derive(Encode, Debug)]
+#[derive(Encode, Decode, Debug)]
 pub struct MetaIndex {
     #[n(0)]
     pub version: String,
@@ -21,7 +21,7 @@ pub struct MetaIndex {
 
 /// Communicates the pagefind/index/*.pf_index file we need to load
 /// when searching for a word that sorts between `from` and `to`
-#[derive(Encode, PartialEq, Debug)]
+#[derive(Encode, Decode, PartialEq, Debug)]
 pub struct MetaChunk {
     #[n(0)]
     pub from: String,
@@ -31,7 +31,7 @@ pub struct MetaChunk {
     pub hash: String,
 }
 
-#[derive(Encode, Debug)]
+#[derive(Encode, Decode, Debug)]
 pub struct MetaPage {
     #[n(0)]
     pub hash: String,
@@ -39,7 +39,7 @@ pub struct MetaPage {
     pub word_count: u32,
 }
 
-#[derive(Encode, Debug)]
+#[derive(Encode, Decode, Debug)]
 pub struct MetaFilter {
     #[n(0)]
     pub filter: String,
@@ -47,7 +47,7 @@ pub struct MetaFilter {
     pub hash: String,
 }
 
-#[derive(Encode, Debug)]
+#[derive(Encode, Decode, Debug)]
 pub struct MetaSort {
     #[n(0)]
     pub sort: String,
