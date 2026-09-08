@@ -127,7 +127,6 @@ A run indexes the whole site anyway — refreshing the cache as it goes — when
 
 - when there is no cache yet, or it was written by a different version of Pagefind
 - when any option that changes what gets indexed has changed since the cache was written
-- when a page left the index, because its file was deleted or because it moved to another language
 - when more than half the site changed, at which point indexing everything is faster anyway
 - when a site-wide change means untouched pages would now be indexed differently, such as the first `data-pagefind-body` appearing on the site
 

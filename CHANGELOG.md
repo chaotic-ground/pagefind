@@ -9,6 +9,9 @@
 
 ## Unreleased
 
+* Added incremental indexing, via a new `--cache-dir` option. With a cache directory configured, a run reads only the files whose size or modification time changed since the previous run and edits the existing search bundle in place, rather than reindexing the whole site. On a 20,000 page site, reindexing after one page changed takes ~3 seconds instead of ~40, and that cost stays roughly flat as the site grows. A run indexes the whole site anyway — refreshing the cache as it goes — whenever it can't safely do less: no cache yet, a cache from another version, a changed indexing option, more than half the site changed, or a site-wide change such as the first `data-pagefind-body` appearing. See [the CLI options](https://pagefind.app/docs/config-options/#cache-directory) for details.
+* Indexing is faster for every site, cache or no cache: index chunks are no longer copied as they are built, and the files of a bundle are now compressed in parallel. Indexing a 20,000 page site went from 61 to 40 seconds.
+
 ## v1.5.2 (April 12, 2026)
 
 * `v1.5.0` was meant to 2x indexing performance, which it does on macOS and Windows. On Linux, with the published musl build, it actually _halves_ the indexing performance. This release subs in jemalloc on Linux musl builds to fix the musl allocator thrashing, and performance now achieves the 2x `v1.4.0` claim.

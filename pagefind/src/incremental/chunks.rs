@@ -51,6 +51,28 @@ pub(crate) fn word_is_empty(word: &PackedWord) -> bool {
     word.pages.is_empty() && word.additional_variants.is_empty()
 }
 
+/// Renumber a page within a word, keeping the page lists sorted.
+pub(crate) fn renumber_page_in_word(word: &mut PackedWord, from: usize, to: usize) {
+    let mut changed = false;
+    for page in word.pages.iter_mut() {
+        if page.page_number == from {
+            page.page_number = to;
+            changed = true;
+        }
+    }
+    for variant in word.additional_variants.iter_mut() {
+        for page in variant.pages.iter_mut() {
+            if page.page_number == from {
+                page.page_number = to;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        sort_word_pages(word);
+    }
+}
+
 pub(crate) fn sort_word_pages(word: &mut PackedWord) {
     word.pages.sort_by_key(|p| p.page_number);
     for variant in word.additional_variants.iter_mut() {
@@ -106,6 +128,14 @@ mod tests {
         let mut only = word("apple", vec![3]);
         remove_page_from_word(&mut only, 3);
         assert!(word_is_empty(&only));
+    }
+
+    #[test]
+    fn renumbering_keeps_pages_sorted() {
+        let mut w = word("apple", vec![0, 3, 90]);
+        renumber_page_in_word(&mut w, 90, 1);
+        let pages: Vec<_> = w.pages.iter().map(|p| p.page_number).collect();
+        assert_eq!(pages, vec![0, 1, 3]);
     }
 
     #[test]
